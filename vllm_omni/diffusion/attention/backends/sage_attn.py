@@ -15,14 +15,11 @@ logger = init_logger(__name__)
 
 if current_omni_platform.is_xpu():
     try:
-        from auto_round_kernel import ARK
-
-        _ark = ARK()
-        xpu_sageattn = _ark.sagev1
+        from auto_round_kernel import sageattn as xpu_sageattn
     except ImportError:
         logger.warning(
-            "XPU SageAttention (auto_round_kernel.ARK.sagev1) is not available. "
-            "Install auto-round-lib==0.13.0 for XPU sage attention support."
+            "XPU SageAttention (auto_round_kernel.sageattn) is not available. "
+            "Install auto-round-lib >= 0.13.1 for XPU sage attention support."
         )
         xpu_sageattn = None
 else:
@@ -97,26 +94,26 @@ class SageAttentionImpl(AttentionImpl):
     ) -> torch.Tensor:
         if xpu_sageattn is None:
             raise ImportError(
-                "XPU SageAttention requires auto-round-lib==0.13.0. Install with: pip install auto-round-lib==0.13.0"
+                "XPU SageAttention requires auto-round-lib >= 0.13.1. Install with: pip install auto-round-lib >= 0.13.1"
             )
+
+        # ARK sageattn supports float16 and bfloat16. 
+        # For float32 or other types, we convert to float16 as a safe fallback.
         orig_dtype = query.dtype
-        # ARK.sagev1 requires float16 inputs
-        q = query.to(torch.float16) if orig_dtype != torch.float16 else query
-        k = key.to(torch.float16) if orig_dtype != torch.float16 else key
-        v = value.to(torch.float16) if orig_dtype != torch.float16 else value
-        # Input is NHD layout [B, S, H, D], ARK.sagev1 expects [B, H, S, D]
-        q = q.transpose(1, 2).contiguous()
-        k = k.transpose(1, 2).contiguous()
-        v = v.transpose(1, 2).contiguous()
+        if orig_dtype not in [torch.float16, torch.bfloat16]:
+            query = query.to(torch.float16)
+            key = key.to(torch.float16)
+            value = value.to(torch.float16)
+
         output = xpu_sageattn(
-            q,
-            k,
-            v,
+            query,
+            key,
+            value,
+            tensor_layout="NHD",
             is_causal=self.causal,
-            scale=self.softmax_scale,
+            sm_scale=self.softmax_scale,
         )
-        # Output is [B, H, S, D], convert back to [B, S, H, D]
-        output = output.transpose(1, 2).contiguous()
-        if orig_dtype != torch.float16:
+
+        if output.dtype != orig_dtype:
             output = output.to(orig_dtype)
         return output
